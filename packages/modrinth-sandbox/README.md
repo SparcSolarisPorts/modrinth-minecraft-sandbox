@@ -75,6 +75,10 @@ The general flow of spawning a sandboxed process is:
 
 	This starts the sandboxed process, and gives us back a `SandboxChild`, which we can use to wait for process termination, or kill the process, or anything else we need to do.
 
+# Java bindings (JNI)
+
+See the [JNI README](jni/README.md) for build instructions, a Java example, and the smoke test.
+
 # License
 
 This crate is dual-licensed under either the MIT or Apache License version 2.
