@@ -1,0 +1,352 @@
+name: Build sandbox
+
+on:
+  workflow_dispatch:
+
+# Linux SPARC64 lacks native libseccomp support. Keep filtering mandatory.
+
+permissions:
+  contents: read
+
+env:
+  SANDBOX: packages/modrinth-sandbox
+
+jobs:
+  agent:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - working-directory: packages/modrinth-sandbox/agent
+        run: bash gradlew shadowJar --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sandbox-agent
+          path: packages/modrinth-sandbox/agent/build/libs/SandboxAgent.jar
+          if-no-files-found: error
+
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - target: sparcv9-sun-solaris
+            runner: ubuntu-22.04
+            arch: sparcv9
+            solaris: true
+          - target: x86_64-pc-solaris
+            runner: ubuntu-22.04
+            arch: x86_64
+            solaris: true
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+          - target: aarch64-apple-darwin
+            runner: macos-15
+          - target: x86_64-pc-windows-msvc
+            runner: windows-2022
+            arch: x64
+          - target: aarch64-pc-windows-msvc
+            runner: windows-2022
+            arch: ARM64
+          - target: i686-pc-windows-msvc
+            runner: windows-2022
+            arch: Win32
+          - target: x86_64-pc-windows-gnu
+            runner: windows-2022
+            arch: mingw
+          - target: sparc64-unknown-linux-gnu
+            runner: ubuntu-24.04
+            arch: sparc64
+            experimental: true
+          - target: powerpc64-unknown-linux-gnu
+            runner: ubuntu-24.04
+            arch: powerpc64
+            cross: true
+            digest: sha256:264106746c37ec88a664ef4ad2967f2427b70e77f0d7e3c430ffa08e773a95d5
+          - target: powerpc64le-unknown-linux-gnu
+            runner: ubuntu-24.04
+            arch: powerpc64le
+            cross: true
+            digest: sha256:e8920fd7382a1180cd03eea750e160eeaca37870d896fb9371365e667b984a56
+    runs-on: ${{ matrix.runner }}
+    continue-on-error: ${{ matrix.experimental == true }}
+    timeout-minutes: ${{ matrix.solaris && 240 || 90 }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      ARCH: ${{ matrix.arch }}
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - if: runner.os == 'Linux' && !matrix.cross && !matrix.solaris && !matrix.experimental
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libseccomp-dev libfuse3-dev libssl-dev pkg-config
+      - name: Prepare Solaris compiler dependencies
+        if: matrix.solaris
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bison flex gawk gperf help2man libtool-bin texinfo ninja-build libgmp-dev libmpfr-dev libmpc-dev
+          sudo install -d -o "$USER" "/opt/solaris/$ARCH"
+      - uses: actions/cache/restore@v4
+        if: matrix.solaris
+        id: solaris-cache
+        with:
+          path: /opt/solaris/${{ matrix.arch }}
+          key: solaris-${{ matrix.runner }}-${{ matrix.arch }}-rust-ci-1.94.0-v1
+      - name: Build Solaris 11.4 cross compiler using Rust CI recipes
+        if: matrix.solaris && steps.solaris-cache.outputs.cache-hit != 'true'
+        working-directory: /tmp
+        run: |
+          base=https://raw.githubusercontent.com/rust-lang/rust/1.94.0/src/ci/docker/scripts
+          for file in shared.sh solaris-toolchain.sh; do
+            curl -fsSL --retry 3 "$base/$file" -o "$file"
+          done
+          sha256sum -c <<'SUMS'
+          4216ef0eff58fc9a05e879a4661ba1512fbf22fe5004cd66a26ef95edb9505de  solaris-toolchain.sh
+          21e47f377d0e4f4104ef887edc119c5a739d96fc715a8d45d8814d834b7a1e8b  shared.sh
+          SUMS
+          for phase in sysroot binutils gcc; do
+            sudo bash /tmp/solaris-toolchain.sh "$ARCH" "$phase"
+          done
+      - uses: actions/cache/save@v4
+        if: matrix.solaris && steps.solaris-cache.outputs.cache-hit != 'true'
+        with:
+          path: /opt/solaris/${{ matrix.arch }}
+          key: ${{ steps.solaris-cache.outputs.cache-primary-key }}
+      - name: Configure Solaris target tools without changing host compilers
+        if: matrix.solaris
+        run: |
+          echo "/opt/solaris/$ARCH/bin" >> "$GITHUB_PATH"
+          target=${TARGET//-/_}
+          {
+            echo "CARGO_TARGET_${target^^}_LINKER=$ARCH-solaris-gcc"
+            echo "CC_${target}=$ARCH-solaris-gcc"
+            echo "CXX_${target}=$ARCH-solaris-g++"
+            echo "AR_${target}=$ARCH-solaris-ar"
+            echo "RANLIB_${target}=$ARCH-solaris-ranlib"
+            echo "CFLAGS_${target}=-m64"
+          } >> "$GITHUB_ENV"
+      - if: matrix.arch == 'mingw'
+        run: |
+          echo 'C:\mingw64\bin' >> "$GITHUB_PATH"
+          echo 'RUSTFLAGS=-C link-arg=-Wl,--stack,16777220' >> "$GITHUB_ENV"
+      - name: Download and verify libseccomp source
+        if: matrix.cross || matrix.experimental
+        run: |
+          curl -fsSL --retry 3 https://github.com/seccomp/libseccomp/releases/download/v2.6.0/libseccomp-2.6.0.tar.gz -o "$RUNNER_TEMP/seccomp.tar.gz"
+          (cd "$RUNNER_TEMP" && echo '83b6085232d1588c379dc9b9cae47bb37407cf262e6e74993c61ba72d2a784dc  seccomp.tar.gz' | sha256sum -c -)
+      - name: Attempt SPARC64 Linux libseccomp build and verify native filter support
+        if: matrix.experimental
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-sparc64-linux-gnu libc6-dev-sparc64-cross gperf qemu-user
+          cd "$RUNNER_TEMP"
+          tar xzf seccomp.tar.gz
+          cd libseccomp-2.6.0
+          ./configure --build="$(gcc -dumpmachine)" --host=sparc64-linux-gnu \
+            --prefix="$RUNNER_TEMP/seccomp" --enable-static --disable-shared --with-pic
+          make -j2
+          make install
+          cd "$RUNNER_TEMP/seccomp"
+          sparc64-linux-gnu-gcc -Iinclude -x c - -x none lib/libseccomp.a -o probe <<'C'
+          #include <linux/audit.h>
+          #include <seccomp.h>
+          #include <errno.h>
+          #include <sys/syscall.h>
+          int main(void) {
+              if (seccomp_arch_native() != AUDIT_ARCH_SPARC64) return 1;
+              scmp_filter_ctx ctx = seccomp_init(SCMP_ACT_ALLOW);
+              if (!ctx) return 1;
+              int rc = seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EPERM), SYS_getpid, 0);
+              if (!rc) rc = seccomp_export_bpf(ctx, 1);
+              seccomp_release(ctx);
+              return rc != 0;
+          }
+          C
+          qemu-sparc64 -L /usr/sparc64-linux-gnu ./probe > filter.bpf
+          test -s filter.bpf
+          {
+            echo 'CARGO_TARGET_SPARC64_UNKNOWN_LINUX_GNU_LINKER=sparc64-linux-gnu-gcc'
+            echo 'CC_sparc64_unknown_linux_gnu=sparc64-linux-gnu-gcc'
+            echo 'AR_sparc64_unknown_linux_gnu=sparc64-linux-gnu-ar'
+            echo "LIBSECCOMP_LIB_PATH=$PWD/lib"
+            echo 'LIBSECCOMP_LINK_TYPE=static'
+          } >> "$GITHUB_ENV"
+      - name: Prepare Cross with target libseccomp and host Java 17
+        if: matrix.cross
+        env:
+          DIGEST: ${{ matrix.digest }}
+        run: |
+          cargo install cross --locked --version 0.2.5
+          mkdir "$RUNNER_TEMP/seccomp-context"
+          mv "$RUNNER_TEMP/seccomp.tar.gz" "$RUNNER_TEMP/seccomp-context/"
+          docker build -t "sandbox-cross:$ARCH" --build-arg BASE="ghcr.io/cross-rs/$TARGET@$DIGEST" \
+            --build-arg HOST="$ARCH-linux-gnu" -f - "$RUNNER_TEMP/seccomp-context" <<'DOCKER'
+          ARG BASE
+          FROM ${BASE}
+          ARG HOST
+          RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends build-essential gperf openjdk-17-jdk-headless && rm -rf /var/lib/apt/lists/*
+          ADD seccomp.tar.gz /tmp/
+          RUN cd /tmp/libseccomp-2.6.0 && ./configure --host="$HOST" --prefix=/opt/seccomp --enable-static --disable-shared --with-pic && make -j2 && make install
+          ENV LIBSECCOMP_LIB_PATH=/opt/seccomp/lib LIBSECCOMP_LINK_TYPE=static GRADLE_USER_HOME=/tmp/gradle
+          DOCKER
+          target=${TARGET//-/_}
+          echo "CROSS_TARGET_${target^^}_IMAGE=sandbox-cross:$ARCH" >> "$GITHUB_ENV"
+      - run: rustup target add "$TARGET"
+      - name: Build only the sandbox library
+        run: |
+          builder=cargo
+          if [[ "${{ matrix.cross }}" == true ]]; then builder=cross; fi
+          "$builder" build --locked --release --target "$TARGET" -p modrinth-sandbox --lib
+      - name: Link JNI and stage native libraries
+        run: |
+          set -eu
+          out="$PWD/target/$TARGET/release"
+          build="$PWD/target/jni-$TARGET"
+          dest="$PWD/target/dist-$TARGET"
+          mkdir -p "$dest"
+          args=()
+          case "$TARGET" in
+            *-windows-msvc)
+              args=(-G 'Visual Studio 17 2022' -A "$ARCH")
+              link=modrinth_sandbox.dll.lib
+              native=modrinth_sandbox.dll
+              bridge=Release/modrinth_sandbox_jni.dll
+              static=modrinth_sandbox.lib ;;
+            *-windows-gnu)
+              args=(-G Ninja -DCMAKE_C_COMPILER=gcc)
+              link=libmodrinth_sandbox.dll.a
+              native=modrinth_sandbox.dll
+              bridge=libmodrinth_sandbox_jni.dll
+              static=libmodrinth_sandbox.a ;;
+            *)
+              ext=so
+              rpath='$ORIGIN'
+              if [[ "$TARGET" == *-darwin ]]; then
+                ext=dylib
+                rpath='@loader_path'
+                install_name_tool -id '@rpath/libmodrinth_sandbox.dylib' "$out/libmodrinth_sandbox.dylib"
+                codesign --force --sign - "$out/libmodrinth_sandbox.dylib"
+              fi
+              native="libmodrinth_sandbox.$ext"
+              link="$native"
+              static=libmodrinth_sandbox.a
+              bridge="libmodrinth_sandbox_jni.$ext"
+              args=(-G Ninja -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON "-DCMAKE_INSTALL_RPATH=$rpath")
+              if [[ -n "${CMAKE_TOOLCHAIN_FILE:-}" ]]; then
+                args+=("-DCMAKE_TOOLCHAIN_FILE=$CMAKE_TOOLCHAIN_FILE")
+              fi ;;
+          esac
+          if [[ "$TARGET" == *-solaris || "${{ matrix.cross }}" == true || "$ARCH" == sparc64 ]]; then
+            mkdir -p "$build/classes"
+            javac --release 17 -encoding UTF-8 -h "$build" -d "$build/classes" \
+              "$SANDBOX/jni/src/com/modrinth/sandbox/Sandbox.java"
+            jar --create --file "$build/modrinth-sandbox.jar" -C "$build/classes" .
+            # Only the LP64 Unix JNI headers are needed, not the host JVM libraries.
+            compiler=("$ARCH-solaris-gcc")
+            if [[ "$ARCH" == sparc64 ]]; then
+              compiler=(sparc64-linux-gnu-gcc)
+            elif [[ "$TARGET" == *-linux-gnu ]]; then
+              compiler=(docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PWD"
+                -v "$JAVA_HOME/include:$JAVA_HOME/include:ro" "sandbox-cross:$ARCH" "$ARCH-linux-gnu-gcc")
+            fi
+            "${compiler[@]}" -m64 -std=c11 -O2 -fPIC -shared \
+              -I"$build" -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" \
+              "$SANDBOX/jni/sandbox.c" -L"$out" -lmodrinth_sandbox \
+              '-Wl,-rpath,$ORIGIN' -o "$build/$bridge"
+          else
+            cmake -S "$SANDBOX/jni" -B "$build" "${args[@]}" -DCMAKE_BUILD_TYPE=Release \
+              -DSANDBOX_LIBRARY="$out/$link" -DBUILD_TESTING=OFF
+            cmake --build "$build" --config Release
+          fi
+          cp "$out/$native" "$out/$static" "$SANDBOX/modrinth_sandbox.h" "$dest/"
+          if [[ "$link" != "$native" ]]; then cp "$out/$link" "$dest/"; fi
+          if [[ "$ARCH" == mingw ]]; then
+            cp "$build/$bridge" "$dest/modrinth_sandbox_jni.dll"
+          else
+            cp "$build/$bridge" "$dest/"
+          fi
+          cp "$build/modrinth-sandbox.jar" "$dest/"
+      - name: Verify cross-built architecture and JNI dependency paths
+        if: matrix.solaris || matrix.cross || matrix.experimental
+        run: |
+          cd "target/dist-$TARGET"
+          test -s libmodrinth_sandbox.a
+          case "$ARCH" in
+            powerpc64) machine='PowerPC64'; endian=big ;;
+            powerpc64le) machine='PowerPC64'; endian=little ;;
+            sparcv9|sparc64) machine='Sparc v9'; endian=big ;;
+            x86_64) machine='Advanced Micro Devices X86-64'; endian=little ;;
+            *) exit 1 ;;
+          esac
+          for lib in libmodrinth_sandbox{,_jni}.so; do
+            header=$(LC_ALL=C readelf -h "$lib")
+            echo "$header"
+            grep -E 'Class: +ELF64' <<< "$header"
+            grep -iE "Machine: +$machine" <<< "$header"
+            grep -F "$endian endian" <<< "$header"
+          done
+          dynamic=$(LC_ALL=C readelf -d libmodrinth_sandbox_jni.so)
+          grep -E 'NEEDED.*\[libmodrinth_sandbox\.so\]' <<< "$dynamic"
+          grep -E '(RUNPATH|RPATH).*\[\$ORIGIN\]' <<< "$dynamic"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sandbox-${{ matrix.target }}
+          path: target/dist-${{ matrix.target }}/
+          if-no-files-found: error
+
+  release:
+    needs: [agent, native]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: sandbox-*
+          path: artifacts
+      - name: Package successful sandbox builds
+        shell: bash
+        run: |
+          mkdir dist
+          for dir in artifacts/sandbox-*; do
+            [[ -d "$dir" ]] || continue
+            name=${dir##*/}
+            if [[ "$name" == sandbox-agent ]]; then
+              cp "$dir/SandboxAgent.jar" dist/
+            else
+              (cd "$dir" && zip -qr "../../dist/$name.zip" .)
+            fi
+          done
+          cd dist
+          if ! compgen -G '*' >/dev/null; then
+            echo '::error::No successful sandbox artifacts to publish.'
+            exit 1
+          fi
+          sha256sum -- * > SHA256SUMS.txt
+      - name: Publish sandbox release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: sandbox-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --latest=false \
+            --title "Sandbox build $GITHUB_RUN_NUMBER (attempt $GITHUB_RUN_ATTEMPT)" \
+            --notes "Includes only successful builds. See $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID for target results."
