@@ -3,8 +3,6 @@ name: Build sandbox
 on:
   workflow_dispatch:
 
-# Linux SPARC64 lacks native libseccomp support. Keep filtering mandatory.
-
 permissions:
   contents: read
 
@@ -55,16 +53,21 @@ jobs:
           - target: aarch64-pc-windows-msvc
             runner: windows-2022
             arch: ARM64
-          - target: i686-pc-windows-msvc
+          - target: i686-pc-windows-gnu
             runner: windows-2022
-            arch: Win32
+            arch: mingw
           - target: x86_64-pc-windows-gnu
             runner: windows-2022
             arch: mingw
           - target: sparc64-unknown-linux-gnu
             runner: ubuntu-24.04
             arch: sparc64
+            linux_gcc: true
             experimental: true
+          - target: riscv64gc-unknown-linux-gnu
+            runner: ubuntu-24.04
+            arch: riscv64
+            linux_gcc: true
           - target: powerpc64-unknown-linux-gnu
             runner: ubuntu-24.04
             arch: powerpc64
@@ -93,7 +96,7 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - if: runner.os == 'Linux' && !matrix.cross && !matrix.solaris && !matrix.experimental
+      - if: runner.os == 'Linux' && !matrix.cross && !matrix.solaris && !matrix.linux_gcc
         run: |
           sudo apt-get update
           sudo apt-get install -y libseccomp-dev libfuse3-dev libssl-dev pkg-config
@@ -142,35 +145,74 @@ jobs:
             echo "RANLIB_${target}=$ARCH-solaris-ranlib"
             echo "CFLAGS_${target}=-m64"
           } >> "$GITHUB_ENV"
+      - name: Install 32-bit MinGW
+        if: matrix.target == 'i686-pc-windows-gnu'
+        uses: egor-tensin/setup-mingw@v2
+        with:
+          platform: x86
+          cc: '0'
       - if: matrix.arch == 'mingw'
         run: |
-          echo 'C:\mingw64\bin' >> "$GITHUB_PATH"
+          if [[ "$TARGET" == i686-pc-windows-gnu ]]; then
+            test "$(gcc -dumpmachine)" = i686-w64-mingw32
+            echo 'CARGO_TARGET_I686_PC_WINDOWS_GNU_LINKER=gcc' >> "$GITHUB_ENV"
+            echo 'CC_i686_pc_windows_gnu=gcc' >> "$GITHUB_ENV"
+            echo 'AR_i686_pc_windows_gnu=ar' >> "$GITHUB_ENV"
+          else
+            echo 'C:\mingw64\bin' >> "$GITHUB_PATH"
+          fi
           echo 'RUSTFLAGS=-C link-arg=-Wl,--stack,16777220' >> "$GITHUB_ENV"
       - name: Download and verify libseccomp source
-        if: matrix.cross || matrix.experimental
+        if: matrix.cross || matrix.arch == 'riscv64'
         run: |
           curl -fsSL --retry 3 https://github.com/seccomp/libseccomp/releases/download/v2.6.0/libseccomp-2.6.0.tar.gz -o "$RUNNER_TEMP/seccomp.tar.gz"
           (cd "$RUNNER_TEMP" && echo '83b6085232d1588c379dc9b9cae47bb37407cf262e6e74993c61ba72d2a784dc  seccomp.tar.gz' | sha256sum -c -)
-      - name: Attempt SPARC64 Linux libseccomp build and verify native filter support
-        if: matrix.experimental
+      - name: Check out tested SPARC64 libseccomp sources
+        if: matrix.arch == 'sparc64'
+        uses: actions/checkout@v4
+        with:
+          repository: SparcSolarisPorts/libseccomp-sparc
+          ref: e5f26f351c18051302844481fb88746ad810f2fe
+          path: target/seccomp-sparc
+          persist-credentials: false
+      - name: Cross-build static libseccomp and verify filter generation
+        if: matrix.linux_gcc
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-sparc64-linux-gnu libc6-dev-sparc64-cross gperf qemu-user
-          cd "$RUNNER_TEMP"
-          tar xzf seccomp.tar.gz
-          cd libseccomp-2.6.0
-          ./configure --build="$(gcc -dumpmachine)" --host=sparc64-linux-gnu \
-            --prefix="$RUNNER_TEMP/seccomp" --enable-static --disable-shared --with-pic
-          make -j2
-          make install
-          cd "$RUNNER_TEMP/seccomp"
-          sparc64-linux-gnu-gcc -Iinclude -x c - -x none lib/libseccomp.a -o probe <<'C'
+          sudo apt-get install -y "gcc-$ARCH-linux-gnu" "libc6-dev-$ARCH-cross" gperf qemu-user autoconf-archive automake libtool
+          prefix="$ARCH-linux-gnu"
+          dest="$RUNNER_TEMP/seccomp"
+          if [[ "$ARCH" == sparc64 ]]; then
+            cd target/seccomp-sparc
+            ./autogen.sh
+            ./configure --disable-shared
+            make -C src -j2 libseccomp.la
+            mkdir -p "$dest"/{lib,include,objects}
+            sources=$(make -s -C src --eval='print-sources: ; @echo $(SOURCES_ALL)' print-sources)
+            for file in $sources; do
+              [[ $file == *.c ]] || continue
+              "$prefix-gcc" -O2 -fPIC -DPIC -fvisibility=hidden -I. -Iinclude -Isrc -DHAVE_CONFIG_H \
+                -c "src/$file" -o "$dest/objects/${file%.c}.o"
+            done
+            "$prefix-ar" rcs "$dest/lib/libseccomp.a" "$dest"/objects/*.o
+            cp include/seccomp{,-syscalls,-kvers}.h "$dest/include/"
+          else
+            cd "$RUNNER_TEMP"
+            tar xzf seccomp.tar.gz
+            cd libseccomp-2.6.0
+            ./configure --build="$(gcc -dumpmachine)" --host="$prefix" \
+              --prefix="$dest" --enable-static --disable-shared --with-pic
+            make -j2
+            make install
+          fi
+          cd "$dest"
+          "$prefix-gcc" -static -Iinclude -DEXPECTED_ARCH="AUDIT_ARCH_${ARCH^^}" -x c - -x none lib/libseccomp.a -o probe <<'C'
           #include <linux/audit.h>
           #include <seccomp.h>
           #include <errno.h>
           #include <sys/syscall.h>
           int main(void) {
-              if (seccomp_arch_native() != AUDIT_ARCH_SPARC64) return 1;
+              if (seccomp_arch_native() != EXPECTED_ARCH) return 1;
               scmp_filter_ctx ctx = seccomp_init(SCMP_ACT_ALLOW);
               if (!ctx) return 1;
               int rc = seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EPERM), SYS_getpid, 0);
@@ -179,12 +221,13 @@ jobs:
               return rc != 0;
           }
           C
-          qemu-sparc64 -L /usr/sparc64-linux-gnu ./probe > filter.bpf
+          "qemu-$ARCH" ./probe > filter.bpf
           test -s filter.bpf
+          target=${TARGET//-/_}
           {
-            echo 'CARGO_TARGET_SPARC64_UNKNOWN_LINUX_GNU_LINKER=sparc64-linux-gnu-gcc'
-            echo 'CC_sparc64_unknown_linux_gnu=sparc64-linux-gnu-gcc'
-            echo 'AR_sparc64_unknown_linux_gnu=sparc64-linux-gnu-ar'
+            echo "CARGO_TARGET_${target^^}_LINKER=$prefix-gcc"
+            echo "CC_${target}=$prefix-gcc"
+            echo "AR_${target}=$prefix-ar"
             echo "LIBSECCOMP_LIB_PATH=$PWD/lib"
             echo 'LIBSECCOMP_LINK_TYPE=static'
           } >> "$GITHUB_ENV"
@@ -275,20 +318,22 @@ jobs:
                 args+=("-DCMAKE_TOOLCHAIN_FILE=$CMAKE_TOOLCHAIN_FILE")
               fi ;;
           esac
-          if [[ "$TARGET" == *-solaris || "${{ matrix.cross }}" == true || "$ARCH" == sparc64 ]]; then
+          if [[ "$TARGET" == *-solaris || "${{ matrix.cross }}" == true || "${{ matrix.linux_gcc }}" == true ]]; then
             mkdir -p "$build/classes"
             javac --release 17 -encoding UTF-8 -h "$build" -d "$build/classes" \
               "$SANDBOX/jni/src/com/modrinth/sandbox/Sandbox.java"
             jar --create --file "$build/modrinth-sandbox.jar" -C "$build/classes" .
             # Only the LP64 Unix JNI headers are needed, not the host JVM libraries.
             compiler=("$ARCH-solaris-gcc")
-            if [[ "$ARCH" == sparc64 ]]; then
-              compiler=(sparc64-linux-gnu-gcc)
+            abi=(-m64)
+            if [[ "${{ matrix.linux_gcc }}" == true ]]; then
+              compiler=("$ARCH-linux-gnu-gcc")
+              abi=()
             elif [[ "$TARGET" == *-linux-gnu ]]; then
               compiler=(docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PWD"
                 -v "$JAVA_HOME/include:$JAVA_HOME/include:ro" "sandbox-cross:$ARCH" "$ARCH-linux-gnu-gcc")
             fi
-            "${compiler[@]}" -m64 -std=c11 -O2 -fPIC -shared \
+            "${compiler[@]}" "${abi[@]}" -std=c11 -O2 -fPIC -shared \
               -I"$build" -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" \
               "$SANDBOX/jni/sandbox.c" -L"$out" -lmodrinth_sandbox \
               '-Wl,-rpath,$ORIGIN' -o "$build/$bridge"
@@ -306,11 +351,12 @@ jobs:
           fi
           cp "$build/modrinth-sandbox.jar" "$dest/"
       - name: Verify cross-built architecture and JNI dependency paths
-        if: matrix.solaris || matrix.cross || matrix.experimental
+        if: matrix.solaris || matrix.cross || matrix.linux_gcc
         run: |
           cd "target/dist-$TARGET"
           test -s libmodrinth_sandbox.a
           case "$ARCH" in
+            riscv64) machine='RISC-V'; endian=little ;;
             powerpc64) machine='PowerPC64'; endian=big ;;
             powerpc64le) machine='PowerPC64'; endian=little ;;
             sparcv9|sparc64) machine='Sparc v9'; endian=big ;;
