@@ -213,7 +213,29 @@ jobs:
         run: |
           builder=cargo
           if [[ "${{ matrix.cross }}" == true ]]; then builder=cross; fi
+          if [[ "$TARGET" == *-solaris ]]; then
+            # Rust's Solaris sysroot omits libcontract. Link against its SONAME only;
+            # Solaris must provide the real functions at runtime.
+            contract_dir=$(mktemp -d "$RUNNER_TEMP/contract.XXXXXXXX")
+            "$ARCH-solaris-gcc" -m64 -shared -nostdlib -fPIC -Wl,-soname,libcontract.so.1 \
+              -o "$contract_dir/libcontract.so" -x c - <<'EOF'
+          int ct_pr_tmpl_set_param(int fd, unsigned int params) { __builtin_trap(); }
+          int ct_tmpl_activate(int fd) { __builtin_trap(); }
+          int ct_tmpl_clear(int fd) { __builtin_trap(); }
+          EOF
+            export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-Lnative=$contract_dir"
+          fi
           "$builder" build --locked --release --target "$TARGET" -p modrinth-sandbox --lib
+          if [[ "$TARGET" == *-solaris ]]; then
+            rm "$contract_dir/libcontract.so"
+            sandbox="target/$TARGET/release/libmodrinth_sandbox.so"
+            dynamic=$(readelf -dW "$sandbox")
+            grep -F '(NEEDED)' <<< "$dynamic" | grep -F '[libcontract.so.1]'
+            symbols=$(readelf --dyn-syms -W "$sandbox")
+            for symbol in ct_pr_tmpl_set_param ct_tmpl_activate ct_tmpl_clear; do
+              grep -E "UND[[:space:]]+$symbol$" <<< "$symbols"
+            done
+          fi
       - name: Link JNI and stage native libraries
         run: |
           set -eu
